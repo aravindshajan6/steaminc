@@ -1,17 +1,29 @@
-# Build context for the single-service (Render/Fly) image.
+# Build context for the single-service production image (Dockerfile).
+# The Dockerfile COPYs files explicitly; this list keeps secrets and junk out of the
+# context entirely, so they cannot leak into a layer even by a careless COPY . .
 .git
 .github
-node_modules
+.claude
+**/node_modules
 *.log
 
 # Never let secrets or local account data into an image layer.
 .env
-.env.local
+.env.*
 **/accounts.json
 **/accounts.json.tmp
 
-# The split-image files are not used by this build.
+# Not part of the runtime.
+docs
+*.md
+backend/test
+extracted_info.md
+
+# The split-image and deploy files are not used by this build.
 docker-compose.yml
+compose.prod.yml
+deploy.sh
+render.yaml
 backend/Dockerfile
 frontend/Dockerfile
 frontend/nginx.conf

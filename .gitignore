@@ -5,6 +5,7 @@
 .env
 .env.*
 !.env.example
+!.env.production.example
 
 **/accounts.json
 **/accounts.json.tmp

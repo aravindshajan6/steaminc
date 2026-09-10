@@ -97,3 +97,94 @@ jobs:
       - name: Show logs on failure
         if: failure()
         run: docker compose logs
+
+  # Builds the production image on a GitHub runner and pushes it to GHCR. The VPS only
+  # ever pulls (compose.prod.yml + deploy.sh) — building there would compete for RAM
+  # with every other app on the box, and mem_limit does not constrain a build.
+  publish:
+    name: Build, smoke-test and push image to GHCR
+    needs: [test, syntax]
+    # Only main ships. Pull requests run every check above but never publish.
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write        # GITHUB_TOKEN gets GHCR write access from this line alone
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/steaminc
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          # `latest` for the normal path, `sha-<short>` so a rollback names a specific build.
+          tags: |
+            type=raw,value=latest
+            type=sha,format=short,prefix=sha-
+
+      # Built into the local daemon first (load), so the smoke test below runs the exact
+      # image that gets pushed — not a rebuild of it.
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=steaminc
+          cache-to: type=gha,mode=max,scope=steaminc
+
+      - name: Smoke-test the image about to ship
+        run: |
+          # Same memory ceiling as compose.prod.yml, so a build that cannot boot inside
+          # it fails here instead of on the VPS.
+          docker run -d --name steaminc-smoke -p 5173:5173 --memory 192m \
+            -e NODE_OPTIONS=--max-old-space-size=112 "$IMAGE:latest"
+          for i in $(seq 1 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' steaminc-smoke)" = healthy ] && break
+            sleep 2
+          done
+          docker inspect -f '{{.State.Health.Status}}' steaminc-smoke | grep -qx healthy \
+            || { echo "never became healthy"; docker logs steaminc-smoke; exit 1; }
+
+          fail=0
+          check() {
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "http://localhost:5173$1")
+            if [ "$code" != "$2" ]; then echo "FAIL $1 -> $code (want $2)"; fail=1;
+            else echo "ok   $1 -> $code"; fi
+          }
+          check /            200
+          check /app.js      200
+          check /api/health  200
+          check /api/config  200
+          check /api/feed    200
+
+          # Regression guards: each of these used to crash the process outright.
+          curl -s -o /dev/null -H 'Cookie: sc_session=%' http://localhost:5173/api/health || true
+          curl -s -o /dev/null --path-as-is 'http://localhost:5173/%' || true
+          sleep 1
+          docker inspect -f '{{.State.Running}}' steaminc-smoke | grep -qx true \
+            || { echo "FAIL: a malformed request killed the container"; docker logs steaminc-smoke; exit 1; }
+          echo "ok   malformed cookie and path did not crash it"
+
+          docker image ls "$IMAGE" --format 'size: {{.Repository}}:{{.Tag}}  {{.Size}}'
+          exit $fail
+
+      - name: Push
+        run: |
+          while read -r tag; do
+            [ -n "$tag" ] && docker push "$tag"
+          done <<< "${{ steps.meta.outputs.tags }}"
