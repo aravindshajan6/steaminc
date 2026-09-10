@@ -280,6 +280,16 @@ way to provide:
 You could publish a cut-down static build to Pages — catalog browsing only, key exposed in the
 client, no accounts, no watchlist sync — but that is a different, worse app.
 
+### Own VPS behind Coolify's Traefik (production)
+
+CI builds the single-service [Dockerfile](Dockerfile), smoke-tests it, and pushes
+`ghcr.io/aravindshajan6/steaminc:{latest,sha-<short>}` on every push to `main`. The VPS only
+pulls: [compose.prod.yml](compose.prod.yml) joins the shared `coolify` network with Traefik
+labels, so there is no proxy of our own and no published port, and [deploy.sh](deploy.sh)
+pulls, restarts, waits for health and prunes dangling images only. `./deploy.sh sha-<short>`
+rolls back. The full runbook, covering DNS, first-time setup, verification and 404-vs-502
+triage, is in [docs/DEPLOY_STEAMINC.md](docs/DEPLOY_STEAMINC.md).
+
 ### Render free tier
 
 Yes, with one structural change and one real caveat.

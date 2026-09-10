@@ -1,0 +1,80 @@
+# Production stack for STEAMINC on the sapper VPS, behind Coolify's existing Traefik.
+#
+# The image is PULLED from GHCR, never built here: builds belong on a GitHub runner,
+# not on a 4 GB box shared with other apps, where mem_limit does not constrain a build
+# and the OOM killer could pick a neighbour.
+#
+# Deliberately absent:
+#   * any `ports:` mapping. Traefik reaches the app over the shared `coolify` network,
+#     so nothing here is directly internet-facing and nothing can collide with 80/443.
+#   * nginx. The docker-compose.yml split exists for local use; here Traefik is already
+#     the proxy, and node serves the static UI itself.
+#   * a database. Accounts go to Atlas when MONGODB_URI is set, else to the volume below.
+#   * a compose-level healthcheck. It would OVERRIDE the image's and the two could drift;
+#     a container that stays unhealthy is silently skipped by Traefik (a 404, not a 502).
+name: steaminc
+
+networks:
+  coolify:
+    external: true          # Coolify's proxy network. Created by Coolify; never by us.
+
+volumes:
+  state:
+    # Explicitly named, so it can never be confused with the dev stack's volume.
+    name: steaminc-prod-state
+
+services:
+  # Prefixed name on purpose: compose publishes the SERVICE name as a DNS alias on every
+  # network the container joins. A generic `app` or `web` would claim that name on the
+  # shared `coolify` network and could shadow a neighbour.
+  steaminc:
+    image: ${STEAMINC_IMAGE:-ghcr.io/aravindshajan6/steaminc:latest}
+    container_name: steaminc
+    restart: unless-stopped
+    networks: [coolify]
+    # An explicit list rather than `env_file: .env`. env_file would inject EVERY line of
+    # .env into the container, including anything unrelated that ends up in that file.
+    # The app gets exactly the variables it reads, nothing more.
+    environment:
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
+      MONGODB_URI: ${MONGODB_URI:-}
+      MONGODB_DB: ${MONGODB_DB:-steaminc}
+      DEFAULT_REGION: ${DEFAULT_REGION:-US}
+      PORT: "5173"
+      DATA_DIR: /app/state
+      # Node sizes its heap from HOST memory, not the cgroup. Without a cap it grows past
+      # mem_limit and the kernel kills the container instead of Node collecting garbage.
+      NODE_OPTIONS: --max-old-space-size=112
+    volumes:
+      - state:/app/state
+    mem_limit: 192m
+    memswap_limit: 192m     # equal to mem_limit: no swapping, a hard ceiling
+    cpus: 0.5
+    labels:
+      # exposedbydefault=false on this Traefik, so without this the container gets no route.
+      - traefik.enable=true
+      - traefik.docker.network=coolify
+      # Router, service and middleware names are global across every app on this Traefik,
+      # so all of them are prefixed `steaminc` to avoid colliding with another stack.
+      - traefik.http.routers.steaminc.rule=Host(`${STEAMINC_HOST:?set STEAMINC_HOST in .env}`)
+      - traefik.http.routers.steaminc.entrypoints=https
+      - traefik.http.routers.steaminc.tls=true
+      - traefik.http.routers.steaminc.tls.certresolver=letsencrypt
+      - traefik.http.routers.steaminc.middlewares=steaminc-compress,steaminc-hsts
+      # The port INSIDE the container. Traefik dials it over the private network.
+      - traefik.http.services.steaminc.loadbalancer.server.port=5173
+      # Node does not gzip; the nginx that used to do it is gone. Traefik does it instead:
+      # app.js and the feed JSON shrink roughly 4x.
+      - traefik.http.middlewares.steaminc-compress.compress=true
+      # HSTS is only ever sent over HTTPS, so it cannot lock anyone out before the cert
+      # exists. No includeSubDomains: other *.sapper.top hosts are not this app's to pin.
+      - traefik.http.middlewares.steaminc-hsts.headers.stsSeconds=31536000
+      # The http router only redirects, but Let's Encrypt answers HTTP-01 on port 80.
+      # Removing it breaks certificate issuance and renewal.
+      - traefik.http.routers.steaminc-http.rule=Host(`${STEAMINC_HOST:?set STEAMINC_HOST in .env}`)
+      - traefik.http.routers.steaminc-http.entrypoints=http
+      - traefik.http.routers.steaminc-http.middlewares=steaminc-https
+      - traefik.http.middlewares.steaminc-https.redirectscheme.scheme=https
+      # Permanent (301 for GET, 308 otherwise), not Traefik's default 302: browsers and
+      # crawlers remember a permanent redirect and stop trying plain http first.
+      - traefik.http.middlewares.steaminc-https.redirectscheme.permanent=true
