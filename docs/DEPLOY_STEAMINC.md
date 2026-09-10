@@ -1,5 +1,18 @@
 # STEAMINC — VPS deploy runbook (sapper, behind Coolify's Traefik, images from GHCR)
 
+STEAMINC-specific. The shared workflow, the rules behind it and the templates for new
+projects are in `DEPLOY_PIPELINE.md`.
+
+**Status (2026-09-10):** live at https://steaminc.sapper.top, deployed by hand. Not yet on
+the Telegram approval bot. That needs three things (see `DEPLOY_PIPELINE.md` → "What a new
+app needs to plug into the bot"):
+1. the `notify` job in `ci.yml`
+2. the `TG_TOKEN`/`TG_CHAT` repo secrets
+3. the bot knowing `steaminc`
+
+`deploy.sh` already meets the bot's contract: it takes `sha-<short>` and exits non-zero on
+failure. Until then, deploy manually with `./deploy.sh`.
+
 Flow: push to `main` → CI tests, builds, smoke-tests and pushes
 `ghcr.io/aravindshajan6/steaminc:{latest,sha-<short>}` → on the VPS: `git pull` + `./deploy.sh`.
 **Nothing is ever built on the VPS.**
@@ -48,12 +61,16 @@ Using a different hostname? Set it as `STEAMINC_HOST` in step 2. It is the only 
 ────────────────────────────────────────────────────────────────────────────
 1. Push to `main`. The **CI → "Build, smoke-test and push image to GHCR"** job runs after the
    unit tests and syntax check pass (~2 min). Check the Actions tab.
-2. **One time only:** GHCR creates new packages as *private*. Make it public so the VPS can pull
-   without credentials:
-   github.com/users/aravindshajan6/packages/container/steaminc/settings → Danger Zone →
-   Change visibility → Public.
-   (Or keep it private and on the VPS run `docker login ghcr.io -u aravindshajan6` with a
-   classic PAT that has only `read:packages`.)
+2. **Visibility.** The package is linked to this public repo and came out *public* on its first
+   push, as mocker's did. Anonymous pulls work, so the VPS needs no credentials. That is safe:
+   the image holds only the code already in the public repo, and secrets arrive at runtime
+   from `/opt/steaminc/.env`. To make it private instead:
+   - github.com/users/aravindshajan6/packages/container/steaminc/settings → Danger Zone →
+     Change visibility → Private.
+   - Then log the VPS in once with a classic PAT that has only `read:packages`:
+     `echo <PAT> | docker login ghcr.io -u aravindshajan6 --password-stdin`
+   Check which state you are in by running `docker pull ghcr.io/aravindshajan6/steaminc:latest`
+   on the VPS **before** logging in.
 
 ────────────────────────────────────────────────────────────────────────────
 ## STEP 2 — first-time server setup (ON THE VPS, inside `tmux new -s deploy`)
@@ -107,6 +124,7 @@ The first certificate takes 10-30 s. When it fails, the cause is DNS about 95% o
 
 | Symptom | Meaning | Check |
 |---|---|---|
+| **404 for this app while every other site works**, and `docker logs coolify-proxy` says `Cannot connect to the Docker daemon` | Traefik holds a stale Docker socket: dockerd restarted under `live-restore=true`, so Traefik sees no container changes. `deploy.sh` now detects this and refuses to deploy | `docker restart coolify-proxy` (all sites blip ~5 s), then `./deploy.sh` |
 | **404** from Traefik | No router matched, or the container is not healthy (Traefik skips it) | `docker ps` shows `(healthy)`? `STEAMINC_HOST` spelled right? Container on `coolify`? |
 | **502** | Router matched but Traefik cannot reach the app | Container restarting (`docker logs steaminc`)? Port label still `5173`? |
 | Cert errors in `coolify-proxy` logs | Let's Encrypt cannot reach port 80 for this name | `dig` result, cloud firewall on 80 |
