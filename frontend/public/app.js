@@ -401,14 +401,17 @@ function renderRows() {
     ? `<div class="notice">Your list is empty. Hit ★ on anything to park it here.</div>` : "";
 
   $("#rows").innerHTML = notice + emptyList + rows.filter((r) => r.items.length).map(rowHTML).join("");
-  wireCards();
+  wireCards($("#rows"));
   document.querySelectorAll(".view-all").forEach((b) =>
     b.addEventListener("click", () =>
       openBrowse({ kind: "row", key: b.dataset.row, name: b.dataset.label })));
 }
 
-function wireCards() {
-  document.querySelectorAll(".card").forEach((card) => {
+// Scoped to the container that was just rebuilt. Wiring the whole document stacked
+// a second listener on every homepage card each time a sheet opened, so ★ fired
+// twice — saved, then immediately removed.
+function wireCards(root) {
+  root.querySelectorAll(".card").forEach((card) => {
     card.addEventListener("click", (e) => {
       // Archive ids are slugs — coercing with + turns them into NaN.
       const media = card.dataset.media;
@@ -425,12 +428,21 @@ function wireCards() {
   });
 }
 
+// Every place a card can be rendered from. Missing one means a star there saves a
+// bare {id, title} with no poster, and the list shows a gradient forever after.
 function findItem(k) {
-  for (const row of state.feed?.rows || []) {
-    const hit = row.items.find((i) => key(i) === k);
+  const pools = [
+    ...(state.feed?.rows || []).map((r) => r.items),
+    state.browse?.items,
+    state.detail?.recommendations,
+    state.list,
+    state.hits,
+  ];
+  for (const pool of pools) {
+    const hit = pool?.find((i) => key(i) === k);
     if (hit) return hit;
   }
-  return state.list.find((i) => key(i) === k) || state.hits.find((i) => key(i) === k);
+  return null;
 }
 
 // Pointer-tracked 3D tilt. Purely decorative, skipped entirely in chill mode.
@@ -772,6 +784,7 @@ async function openSheet(media, id, updateHash = true) {
 function closeSheet(updateHash = true) {
   $("#sheetWrap").hidden = true;
   state.open = null;
+  state.detail = null;
   if (updateHash && location.hash) history.pushState("", document.title, location.pathname);
 }
 
@@ -843,6 +856,7 @@ function provRow(label, list, cls, link) {
 }
 
 function renderSheet(d) {
+  state.detail = d;
   const isFree = d.media === "free";
   const providers = d.providers || {};
   const anywhere = ["stream", "free", "ads", "rent", "buy"].some((k) => providers[k]?.length);
@@ -895,7 +909,7 @@ function renderSheet(d) {
   ].filter(Boolean);
 
   $("#sheetBody").innerHTML = `
-    <div class="sheet-hero" style="background:${d.backdrop ? `url('${IMG}/w1280${d.backdrop}') center 25%/cover` : genArt(d.title)}"></div>
+    <div class="sheet-hero" style="background:${d.backdrop ? `url('${art(d.backdrop, "w1280")}') center 25%/cover` : genArt(d.title)}"></div>
     <div class="sheet-head">
       <h2 class="sheet-title glitch" id="sheetTitle" data-text="${esc(d.title)}">${esc(d.title)}</h2>
       ${d.tagline ? `<p class="sheet-tag">“${esc(d.tagline)}”</p>` : ""}
@@ -972,7 +986,7 @@ function renderSheet(d) {
   loadComments(d.media, d.id);
   $("#sheetBody").querySelector("[data-free]")?.addEventListener("click", (e) =>
     openSheet("free", e.currentTarget.dataset.free));
-  wireCards();
+  wireCards($("#sheetBody"));
   $("#sheetWrap").scrollTop = 0;
 }
 
@@ -1200,7 +1214,7 @@ function renderBrowse() {
     <div class="grid">${b.items.map(cardHTML).join("")}</div>
     ${pagerHTML(b.page, b.totalPages)}`;
 
-  wireCards();
+  wireCards($("#rows"));
 
   const sort = $("#catSort");
   if (sort) sort.onchange = async (e) => {

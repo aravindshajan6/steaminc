@@ -763,7 +763,13 @@ const MIME = {
 };
 
 async function serveStatic(pathname, res) {
-  const rel = normalize(decodeURIComponent(pathname)).replace(/^(\.\.[/\\])+/, "");
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return send(res, 400, { error: "bad path" }); // "/%" used to throw and kill the process
+  }
+  const rel = normalize(decoded).replace(/^(\.\.[/\\])+/, "");
   let file = join(PUBLIC_DIR, rel === "/" || rel === "\\" ? "index.html" : rel);
   if (!file.startsWith(PUBLIC_DIR)) return send(res, 403, { error: "forbidden" });
 
@@ -802,7 +808,20 @@ function send(res, status, payload, headers = {}) {
 
 /* ---------------------------------------------------------------- server --- */
 
+// An async request handler that throws becomes an unhandled rejection, and Node
+// exits on those. Every request is client-controlled input, so nothing here may be
+// allowed to escape: one bad request must cost one 500, never the whole process.
 const server = createServer(async (req, res) => {
+  try {
+    await handle(req, res);
+  } catch (err) {
+    console.error(`[http] ${req.method} ${req.url} ->`, err.message);
+    if (!res.headersSent) send(res, 500, { error: "internal error" });
+    else res.destroy();
+  }
+});
+
+async function handle(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
 
   if (url.pathname.startsWith("/api/")) {
@@ -814,7 +833,7 @@ const server = createServer(async (req, res) => {
       req,
       res,
       token,
-      user: await store.sessionUser(token),
+      user: null, // resolved inside the try below — a store outage must not crash
       headers: {},
       // Behind nginx every request arrives from the proxy's container IP, which would
       // put every user in ONE login-throttle bucket — one attacker could lock out
@@ -827,6 +846,7 @@ const server = createServer(async (req, res) => {
     };
 
     try {
+      ctx.user = await store.sessionUser(token);
       send(res, 200, await handler(url.searchParams, ctx), ctx.headers);
     } catch (err) {
       const status = err.status || 502;
@@ -843,7 +863,7 @@ const server = createServer(async (req, res) => {
     return send(res, 404, { error: "This is the API. The UI is served by the frontend container." });
   }
   await serveStatic(url.pathname, res);
-});
+}
 
 // A misconfigured database should fail loudly at boot, not on the first signup.
 try {
