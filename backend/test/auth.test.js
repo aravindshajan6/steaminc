@@ -146,6 +146,14 @@ describe("cookies", () => {
     assert.deepEqual(parseCookies("novalue"), {});
   });
 
+  test("a malformed percent-escape does not throw", () => {
+    // Regression: "sc_session=%" made decodeURIComponent throw before any try
+    // block, and the unhandled rejection took the whole server down.
+    assert.doesNotThrow(() => parseCookies("sc_session=%"));
+    assert.equal(parseCookies("sc_session=%E0%A4%A; other=1").sc_session, "%E0%A4%A");
+    assert.equal(parseCookies("bad=%; other=1").other, "1", "one bad cookie must not drop the rest");
+  });
+
   test("session lifetime is 30 days", () => {
     assert.equal(SESSION_TTL_MS, 30 * 864e5);
   });
