@@ -24,6 +24,25 @@ if ! docker network inspect coolify >/dev/null 2>&1; then
   exit 1
 fi
 
+# Traefik discovers containers through the Docker socket. This host runs with
+# live-restore=true, so when dockerd restarts the proxy keeps running while dockerd
+# creates a NEW socket file. The proxy is left holding the dead one and stops seeing
+# container changes (observed 2026-09-09: `Cannot connect to the Docker daemon` in its
+# logs). Deploying then is worse than not deploying: Traefik keeps routing to the OLD
+# container's address, so a working site turns into a 502. Compare the socket's inode
+# on the host with the one inside the proxy, and refuse to continue on a mismatch.
+host_sock=$(stat -c %i /var/run/docker.sock 2>/dev/null || true)
+proxy_sock=$(docker exec coolify-proxy stat -c %i /var/run/docker.sock 2>/dev/null || true)
+if [[ -n "$host_sock" && -n "$proxy_sock" && "$host_sock" != "$proxy_sock" ]]; then
+  cat >&2 <<EOF
+!! coolify-proxy is holding a stale Docker socket (host inode ${host_sock}, proxy ${proxy_sock}).
+   Traefik cannot see container changes, so this deploy would not be routed.
+   Fix:  docker restart coolify-proxy   (every site on this proxy blips for ~5s)
+   then re-run ./deploy.sh
+EOF
+  exit 1
+fi
+
 export STEAMINC_IMAGE="ghcr.io/aravindshajan6/steaminc:${TAG}"
 echo "==> deploying ${STEAMINC_IMAGE}  ->  https://${HOST}"
 

@@ -188,3 +188,28 @@ jobs:
           while read -r tag; do
             [ -n "$tag" ] && docker push "$tag"
           done <<< "${{ steps.meta.outputs.tags }}"
+
+  # Asks for deploy approval in Telegram, like every other app on the VPS. ✅ Deploy → YES
+  # makes the deploy bot run /opt/steaminc/deploy.sh sha-<short>, so `callback_data` must
+  # stay exactly dep:steaminc:<tag>. The bot only accepts apps in its APPS list.
+  notify:
+    name: Ask to deploy (Telegram)
+    needs: publish
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send the approval request
+        env:                                  # via env, never pasted into the script
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+        run: |
+          if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then
+            echo "TG_TOKEN/TG_CHAT not set on this repo — no approval request sent"; exit 1
+          fi
+          SHA="sha-$(echo "$GITHUB_SHA" | cut -c1-7)"
+          # -f: fail the step if Telegram rejects the call, instead of passing silently.
+          curl -sf "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TG_CHAT}" \
+            --data-urlencode "text=🚀 steaminc ${SHA} built - deploy to production?" \
+            --data-urlencode "reply_markup={\"inline_keyboard\":[[{\"text\":\"✅ Deploy\",\"callback_data\":\"dep:steaminc:${SHA}\"},{\"text\":\"✖ Skip\",\"callback_data\":\"cn\"}]]}" >/dev/null
+          echo "approval request sent for ${SHA}"
