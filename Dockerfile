@@ -23,6 +23,9 @@ RUN npm ci --omit=dev --no-audit --no-fund
 # ---- runtime ----------------------------------------------------------------------
 FROM node:22-alpine
 
+# Pick up Alpine security fixes (busybox, openssl, musl, zlib) newer than the base image.
+RUN apk upgrade --no-cache
+
 # The runtime never installs anything, so the package managers are dead weight in the
 # final image (~20 MB) and one more thing to patch. The deps stage above keeps them.
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
