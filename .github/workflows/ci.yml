@@ -192,24 +192,47 @@ jobs:
   # Asks for deploy approval in Telegram, like every other app on the VPS. ✅ Deploy → YES
   # makes the deploy bot run /opt/steaminc/deploy.sh sha-<short>, so `callback_data` must
   # stay exactly dep:steaminc:<tag>. The bot only accepts apps in its APPS list.
-  notify:
-    name: Ask to deploy (Telegram)
+  # Auto-deploy (owner, 2026-12-08): the Telegram gate is replaced by a restricted
+  # key. It can only run `deploy sha-<hex>` for steaminc (forced command
+  # /usr/local/bin/app-deploy steaminc), so this workflow cannot touch another app
+  # or open a shell.
+  deploy:
+    name: Deploy to sapper
     needs: publish
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - name: Send the approval request
-        env:                                  # via env, never pasted into the script
+      - name: Deploy and verify
+        env:
+          KEY: ${{ secrets.AUTO_DEPLOY_KEY }}
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
         run: |
-          if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then
-            echo "TG_TOKEN/TG_CHAT not set on this repo — no approval request sent"; exit 1
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/deploy; chmod 600 ~/.ssh/deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts; chmod 600 ~/.ssh/known_hosts
+          SHA="sha-$(echo "${{ github.sha }}" | cut -c1-7)"
+
+          ssh -i ~/.ssh/deploy -o BatchMode=yes -o StrictHostKeyChecking=yes \
+              -o ConnectTimeout=15 "root@${HOST}" "deploy ${SHA}"
+
+          code=""
+          for i in $(seq 1 12); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -m 20 https://steaminc.sapper.top/health || true)
+            [ "$code" = "200" ] && break
+            sleep 5
+          done
+          [ "$code" = "200" ] || { echo "::error::steaminc did not answer 200 after deploy (got $code)"; exit 1; }
+
+          if [ -n "${TG_TOKEN:-}" ] && [ -n "${TG_CHAT:-}" ]; then
+            printf '\342\234\205 steaminc deployed %s' "$SHA" > t.txt
+            curl -s -m 20 --config - >/dev/null <<CFG || true
+          url = "https://api.telegram.org/bot${TG_TOKEN}/sendMessage"
+          data-urlencode = "chat_id=${TG_CHAT}"
+          data-urlencode = "text@t.txt"
+          CFG
+            rm -f t.txt
           fi
-          SHA="sha-$(echo "$GITHUB_SHA" | cut -c1-7)"
-          # -f: fail the step if Telegram rejects the call, instead of passing silently.
-          curl -sf "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-            --data-urlencode "chat_id=${TG_CHAT}" \
-            --data-urlencode "text=🚀 steaminc ${SHA} built - deploy to production?" \
-            --data-urlencode "reply_markup={\"inline_keyboard\":[[{\"text\":\"✅ Deploy\",\"callback_data\":\"dep:steaminc:${SHA}\"},{\"text\":\"✖ Skip\",\"callback_data\":\"cn\"}]]}" >/dev/null
-          echo "approval request sent for ${SHA}"
