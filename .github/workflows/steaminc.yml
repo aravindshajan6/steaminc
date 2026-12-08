@@ -1,0 +1,238 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # No install step: the suite covers the dependency-free modules, and the
+      # only dependency (mongodb) is optional and dynamically imported.
+      - name: Run tests
+        run: npm test
+
+  syntax:
+    name: Syntax check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Catches the class of error that has actually bitten this project: a bad
+      # edit leaving a file unparseable, which would otherwise only surface when
+      # the container failed to boot.
+      - name: Parse every source file
+        run: |
+          for f in backend/*.js frontend/public/app.js; do
+            node --check "$f" || exit 1
+          done
+          echo "all source files parse"
+
+  smoke:
+    name: Build images and smoke-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # No TMDB key in CI, so the app boots in demo mode on bundled data. That is
+      # the point: it proves the fallback path works for anyone cloning this.
+      - name: Build and start the stack
+        run: docker compose up --build -d
+
+      - name: Wait for health
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fs http://localhost:8080/api/health > /dev/null; then
+              echo "healthy after ${i}0s"; exit 0
+            fi
+            sleep 10
+          done
+          echo "never became healthy"; docker compose logs; exit 1
+
+      - name: Smoke-test the routes
+        run: |
+          fail=0
+          check() {
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "http://localhost:8080$1")
+            if [ "$code" != "$2" ]; then echo "FAIL $1 -> $code (want $2)"; fail=1;
+            else echo "ok   $1 -> $code"; fi
+          }
+          check /                                  200
+          check /app.js                            200
+          check /styles.css                        200
+          check /api/health                        200
+          check /api/config                        200
+          check /api/feed                          200
+          check /api/auth/me                       200
+          check /api/row?key=nonsense              404
+          exit $fail
+
+      - name: Security headers are present on the proxied path
+        run: |
+          h=$(curl -sI http://localhost:8080/api/health)
+          echo "$h" | grep -qi 'x-content-type-options: nosniff' || { echo "missing nosniff"; exit 1; }
+          echo "$h" | grep -qi 'x-frame-options' || { echo "missing x-frame-options"; exit 1; }
+          # Regression guard: nginx and the backend both set these, and the proxy
+          # must hide the upstream copies so each appears exactly once.
+          [ "$(echo "$h" | grep -ci '^x-frame-options')" = "1" ] || { echo "duplicated header"; exit 1; }
+          echo "headers correct, no duplicates"
+
+      - name: The backend must NOT be reachable from the host
+        run: |
+          if curl -fs --max-time 5 http://localhost:5173/api/health > /dev/null; then
+            echo "FAIL: backend port is published"; exit 1
+          fi
+          echo "ok: backend is not published"
+
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose logs
+
+  # Builds the production image on a GitHub runner and pushes it to GHCR. The VPS only
+  # ever pulls (compose.prod.yml + deploy.sh) — building there would compete for RAM
+  # with every other app on the box, and mem_limit does not constrain a build.
+  publish:
+    name: Build, smoke-test and push image to GHCR
+    needs: [test, syntax]
+    # Only main ships. Pull requests run every check above but never publish.
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write        # GITHUB_TOKEN gets GHCR write access from this line alone
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/steaminc
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          # `latest` for the normal path, `sha-<short>` so a rollback names a specific build.
+          tags: |
+            type=raw,value=latest
+            type=sha,format=short,prefix=sha-
+
+      # Built into the local daemon first (load), so the smoke test below runs the exact
+      # image that gets pushed — not a rebuild of it.
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=steaminc
+          cache-to: type=gha,mode=max,scope=steaminc
+
+      - name: Smoke-test the image about to ship
+        run: |
+          # Same memory ceiling as compose.prod.yml, so a build that cannot boot inside
+          # it fails here instead of on the VPS.
+          docker run -d --name steaminc-smoke -p 5173:5173 --memory 192m \
+            -e NODE_OPTIONS=--max-old-space-size=112 "$IMAGE:latest"
+          for i in $(seq 1 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' steaminc-smoke)" = healthy ] && break
+            sleep 2
+          done
+          docker inspect -f '{{.State.Health.Status}}' steaminc-smoke | grep -qx healthy \
+            || { echo "never became healthy"; docker logs steaminc-smoke; exit 1; }
+
+          fail=0
+          check() {
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "http://localhost:5173$1")
+            if [ "$code" != "$2" ]; then echo "FAIL $1 -> $code (want $2)"; fail=1;
+            else echo "ok   $1 -> $code"; fi
+          }
+          check /            200
+          check /app.js      200
+          check /api/health  200
+          check /api/config  200
+          check /api/feed    200
+
+          # Regression guards: each of these used to crash the process outright.
+          curl -s -o /dev/null -H 'Cookie: sc_session=%' http://localhost:5173/api/health || true
+          curl -s -o /dev/null --path-as-is 'http://localhost:5173/%' || true
+          sleep 1
+          docker inspect -f '{{.State.Running}}' steaminc-smoke | grep -qx true \
+            || { echo "FAIL: a malformed request killed the container"; docker logs steaminc-smoke; exit 1; }
+          echo "ok   malformed cookie and path did not crash it"
+
+          docker image ls "$IMAGE" --format 'size: {{.Repository}}:{{.Tag}}  {{.Size}}'
+          exit $fail
+
+      - name: Push
+        run: |
+          while read -r tag; do
+            [ -n "$tag" ] && docker push "$tag"
+          done <<< "${{ steps.meta.outputs.tags }}"
+
+  # Asks for deploy approval in Telegram, like every other app on the VPS. ✅ Deploy → YES
+  # makes the deploy bot run /opt/steaminc/deploy.sh sha-<short>, so `callback_data` must
+  # stay exactly dep:steaminc:<tag>. The bot only accepts apps in its APPS list.
+  # Auto-deploy (owner, 2026-12-08): the Telegram gate is replaced by a restricted
+  # key. It can only run `deploy sha-<hex>` for steaminc (forced command
+  # /usr/local/bin/app-deploy steaminc), so this workflow cannot touch another app
+  # or open a shell.
+  deploy:
+    name: Deploy to sapper
+    needs: publish
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy and verify
+        env:
+          KEY: ${{ secrets.AUTO_DEPLOY_KEY }}
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/deploy; chmod 600 ~/.ssh/deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts; chmod 600 ~/.ssh/known_hosts
+          SHA="sha-$(echo "${{ github.sha }}" | cut -c1-7)"
+
+          ssh -i ~/.ssh/deploy -o BatchMode=yes -o StrictHostKeyChecking=yes \
+              -o ConnectTimeout=15 "root@${HOST}" "deploy ${SHA}"
+
+          code=""
+          for i in $(seq 1 12); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -m 20 https://steaminc.sapper.top/health || true)
+            [ "$code" = "200" ] && break
+            sleep 5
+          done
+          [ "$code" = "200" ] || { echo "::error::steaminc did not answer 200 after deploy (got $code)"; exit 1; }
+
+          if [ -n "${TG_TOKEN:-}" ] && [ -n "${TG_CHAT:-}" ]; then
+            printf '\342\234\205 steaminc deployed %s' "$SHA" > t.txt
+            curl -s -m 20 --config - >/dev/null <<CFG || true
+          url = "https://api.telegram.org/bot${TG_TOKEN}/sendMessage"
+          data-urlencode = "chat_id=${TG_CHAT}"
+          data-urlencode = "text@t.txt"
+          CFG
+            rm -f t.txt
+          fi
